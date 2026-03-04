@@ -1,0 +1,19 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+trafilatura = "*"
+sanic = "*"
+sanic-ext = "*"
+aiohttp = "*"
+aiosqlite = "*"
+aiohttp-socks = "*"
+justext = "*"
+readability-lxml = "*"
+
+[dev-packages]
+
+[requires]
+python_version = "3.14"
