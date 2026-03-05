@@ -45,7 +45,7 @@ async def fetch_all(
     # user has explicitly rejected.
     async with db.execute(
         """SELECT id, url FROM urls
-           WHERE validity_score <= ?
+           WHERE (validity_score <= ? OR NOT EXISTS (SELECT 1 FROM downloads WHERE url_id = urls.id))
            AND (human_valid IS NULL OR human_valid = 1)""",
         (max_score,),
     ) as cur:

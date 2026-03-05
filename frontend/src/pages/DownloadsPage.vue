@@ -51,6 +51,23 @@
               </span>
             </q-td>
           </template>
+          <template #body-cell-validity_score_abs="props">
+            <q-td :props="props">{{ Math.abs(props.row.validity_score).toFixed(2) }}</q-td>
+          </template>
+          <template #body-cell-url_id="props">
+            <q-td :props="props">
+              <router-link :to="`/downloads?url_id=${props.row.url_id}`" class="text-primary">
+                #{{ props.row.url_id }}
+              </router-link>
+            </q-td>
+          </template>
+          <template #body-cell-parse_count="props">
+            <q-td :props="props">
+              <router-link :to="`/articles?download_id=${props.row.id}`" class="text-primary">
+                {{ props.row.parse_count }}
+              </router-link>
+            </q-td>
+          </template>
           <template #body-cell-human_valid="props">
             <q-td :props="props">
               <q-btn-group flat>
@@ -144,17 +161,20 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue';
+import { useRoute } from 'vue-router';
 import { useQuasar, type QTableProps } from 'quasar';
 import * as api from '../api';
 import type { DownloadRow, DownloadDetail } from '../api';
 
 const $q = useQuasar();
+const route = useRoute();
 const rows = ref<DownloadRow[]>([]);
 const categories = ref<string[]>([]);
 const modes = ref<string[]>(['direct', 'playwright']);
 const loading = ref(false);
 const filterCategory = ref('');
 const filterMode = ref('');
+const filterUrlId = ref<number | undefined>(undefined);
 const selectedRow = ref<DownloadRow | null>(null);
 const detail = ref<DownloadDetail | null>(null);
 const detailLoading = ref(false);
@@ -167,6 +187,9 @@ const columns: QTableProps['columns'] = [
   { name: 'http_status', label: 'HTTP', field: 'http_status', align: 'right', sortable: true },
   { name: 'downloaded_at', label: 'Downloaded', field: 'downloaded_at', align: 'right', sortable: true },
   { name: 'validity_score', label: 'Score', field: 'validity_score', align: 'right', sortable: true },
+  { name: 'validity_score_abs', label: '|Score|', field: (row: DownloadRow) => Math.abs(row.validity_score), align: 'right', sortable: true },
+  { name: 'url_id', label: 'URL', field: 'url_id', align: 'right', sortable: false },
+  { name: 'parse_count', label: 'Parses', field: 'parse_count', align: 'right', sortable: false },
   { name: 'human_valid', label: 'Human', field: 'human_valid', align: 'center', sortable: false },
 ];
 
@@ -183,6 +206,7 @@ async function load(page: number, rowsPerPage: number, sortBy: string | null, de
       page, page_size: rowsPerPage,
       category: filterCategory.value || undefined,
       mode: filterMode.value || undefined,
+      url_id: filterUrlId.value,
       sort_by: sortBy ?? 'id',
       sort_desc: descending,
     });
@@ -223,5 +247,10 @@ async function setHumanValid(row: DownloadRow, value: boolean | null) {
   }
 }
 
-onMounted(() => { void loadCategories(); void load(1, 25, 'id', true); });
+onMounted(() => {
+  void loadCategories();
+  const uid = route.query.url_id;
+  if (uid) filterUrlId.value = Number(uid);
+  void load(1, 25, 'id', true);
+});
 </script>

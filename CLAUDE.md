@@ -54,9 +54,14 @@ POST /api/urls                — bulk add {urls: [...], category: "..."}
 PATCH /api/urls/<id>          — set human_valid
 GET  /api/articles            — paginated parses; ?page=&page_size=&category=&search=
 GET  /api/articles/<id>
+GET  /api/articles/random     — random parse for voting (95% unvoted, 5% already-voted attention check)
 PATCH /api/articles/<id>      — set human_valid
+GET  /api/downloads           — paginated; ?page=&page_size=&category=&mode=&url_id=
+GET  /api/downloads/<id>      — full detail incl. raw HTML content + headers
+PATCH /api/downloads/<id>     — set human_valid
 POST /api/jobs/download       — {mode, max_score}
 POST /api/jobs/parse          — {mode, max_score}
+POST /api/jobs/rerank         — recompute validity scores for all entities
 GET  /api/jobs
 GET  /api/jobs/<id>
 GET  /api/keywords            — ?category= filter
@@ -70,8 +75,10 @@ DELETE /api/keywords/<id>
 - `/` — Dashboard: stats cards, pipeline run controls (download/parse), live-polling job list
 - `/urls` — Bulk URL upload + paginated table with human_valid thumbs
 - `/articles` — Search/filter + paginated table, click row → detail
-- `/articles/:id` — Full article text, validity reasons, human_valid controls
+- `/articles/:id` — Full article text, validity reasons, human_valid controls; text selection → add as keyword
+- `/downloads` — Paginated table of raw HTML downloads; filtering/sorting; human_valid thumbs; click row → detail side panel with full HTML
 - `/keywords` — Add keywords with float scores, inline score editing (QPopupEdit), delete
+- `/vote` — Interactive voting page: random article shown with ←/→ buttons (also arrow keys); includes attention checks (5% re-shows already-voted articles) and confirmation dialogs when vote contradicts computed score (|score| > 1)
 
 `src/api.ts` contains all typed API helpers and interfaces.
 
@@ -81,6 +88,7 @@ DELETE /api/keywords/<id>
 - No separate validate job — scoring runs inline after each fetch/parse
 - Concurrent jobs are allowed
 - `legacy/` directory contains the original non-async scripts (kept for reference)
+- `_bool()` helper in server.py: aiosqlite returns SQLite booleans as integers (0/1), not Python bools. All `human_valid` fields must be wrapped with `_bool()` before JSON serialisation, or JS strict equality (`!==`) breaks
 
 ## Miscellaneous info
 

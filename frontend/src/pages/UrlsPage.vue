@@ -35,15 +35,39 @@
             style="cursor:default; text-decoration:underline dotted">
             {{ (props.row.validity_score as number).toFixed(2) }}
             <q-tooltip max-width="320px">
-              <div v-if="props.row.validity_reason?.length">
-                <div v-for="r in props.row.validity_reason" :key="r.text" class="q-mb-xs">
-                  <span :class="r.score >= 0 ? 'text-positive' : 'text-negative'">{{ r.score >= 0 ? '+' : '' }}{{ r.score.toFixed(2) }}</span>
-                  &nbsp;{{ r.text }}
-                </div>
+              <div v-if="props.row.best_download_score != null" class="q-mb-xs">
+                <span :class="(props.row.best_download_score ?? 0) >= 0 ? 'text-positive' : 'text-negative'">
+                  {{ (props.row.best_download_score ?? 0) >= 0 ? '+' : '' }}{{ (props.row.best_download_score ?? 0).toFixed(2) }}
+                </span>
+                &nbsp;Best download score
+                <span v-if="props.row.best_download_id != null" class="text-grey-4 q-ml-xs">(download #{{ props.row.best_download_id }})</span>
               </div>
-              <div v-else class="text-grey-4">Rollup of child download scores (no own reasons)</div>
+              <div v-for="r in props.row.validity_reason ?? []" :key="r.text" class="q-mb-xs">
+                <span :class="r.score >= 0 ? 'text-positive' : 'text-negative'">{{ r.score >= 0 ? '+' : '' }}{{
+                  r.score.toFixed(2) }}</span>
+                &nbsp;{{ r.text }}
+              </div>
+              <div v-if="props.row.best_download_score == null && !props.row.validity_reason?.length"
+                class="text-grey-4">No score data</div>
             </q-tooltip>
           </span>
+        </q-td>
+      </template>
+      <template #body-cell-validity_score_abs="props">
+        <q-td :props="props">{{ Math.abs(props.row.validity_score).toFixed(2) }}</q-td>
+      </template>
+      <template #body-cell-download_count="props">
+        <q-td :props="props">
+          <router-link :to="`/downloads?url_id=${props.row.id}`" class="text-primary">
+            {{ props.row.download_count }}
+          </router-link>
+        </q-td>
+      </template>
+      <template #body-cell-parse_count="props">
+        <q-td :props="props">
+          <router-link :to="`/articles?url_id=${props.row.id}`" class="text-primary">
+            {{ props.row.parse_count }}
+          </router-link>
         </q-td>
       </template>
       <template #body-cell-human_valid="props">
@@ -83,6 +107,9 @@ const columns: QTableProps['columns'] = [
   { name: 'category', label: 'Category', field: 'category', align: 'left', sortable: true },
   { name: 'added_at', label: 'Added', field: 'added_at', align: 'right', sortable: true },
   { name: 'validity_score', label: 'Score', field: 'validity_score', align: 'right', sortable: true },
+  { name: 'validity_score_abs', label: '|Score|', field: (row: UrlRow) => Math.abs(row.validity_score), align: 'right', sortable: true },
+  { name: 'download_count', label: 'DLs', field: 'download_count', align: 'right', sortable: false },
+  { name: 'parse_count', label: 'Parses', field: 'parse_count', align: 'right', sortable: false },
   { name: 'human_valid', label: 'Human', field: 'human_valid', align: 'center', sortable: false },
 ];
 

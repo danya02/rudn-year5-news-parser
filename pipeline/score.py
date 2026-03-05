@@ -11,8 +11,8 @@ The entity's validity_score is the running sum of all reason scores:
     negative → system thinks something is wrong
 
 Roll-up chain:
-    parse  → download  (download.validity_score = own_score + Σ child parse scores)
-    download → url     (url.validity_score = Σ child download scores)
+    parse  → download  (download.validity_score = own_score + max(child parse scores))
+    download → url     (url.validity_score = max(child download scores))
 
 validity_reason always stores ONLY the entity's own reasons (not children's),
 so it can be re-read and re-summed without double-counting.
@@ -123,8 +123,8 @@ async def _recompute_download_composite(
     download_id: int, db: aiosqlite.Connection
 ) -> None:
     """
-    Recompute download.validity_score from its stored own-reasons plus all
-    child parse scores.  Does NOT re-analyse the HTML.
+    Recompute download.validity_score from its stored own-reasons plus the
+    best (max) child parse score.  Does NOT re-analyse the HTML.
     """
     async with db.execute(
         "SELECT validity_reason FROM downloads WHERE id = ?", (download_id,)
@@ -137,22 +137,29 @@ async def _recompute_download_composite(
     ) as cur:
         parse_scores = [row[0] async for row in cur]
 
+    best_parse = max(parse_scores, default=0.0)
     await db.execute(
         "UPDATE downloads SET validity_score = ? WHERE id = ?",
-        (own_score + sum(parse_scores), download_id),
+        (own_score + best_parse, download_id),
     )
 
 
 async def _recompute_url_score(url_id: int, db: aiosqlite.Connection) -> None:
-    """Recompute url.validity_score = Σ child download scores."""
+    """Recompute url.validity_score = max child download score + own reasons (e.g. human bonus)."""
     async with db.execute(
         "SELECT validity_score FROM downloads WHERE url_id = ?", (url_id,)
     ) as cur:
         dl_scores = [row[0] async for row in cur]
 
+    async with db.execute(
+        "SELECT validity_reason FROM urls WHERE id = ?", (url_id,)
+    ) as cur:
+        url_row = await cur.fetchone()
+    own_score = sum(r["score"] for r in json.loads((url_row or ("[]",))[0] or "[]"))
+
     await db.execute(
         "UPDATE urls SET validity_score = ? WHERE id = ?",
-        (sum(dl_scores), url_id),
+        (max(dl_scores, default=0.0) + own_score, url_id),
     )
 
 
@@ -164,12 +171,12 @@ _HUMAN_UPVOTE_KIND = "human_upvote"
 
 
 def _apply_human_bonus(
-    reasons: list[Reason], upvoted: bool, bonus: float
+    reasons: list[Reason], upvoted: bool, bonus: float, label: str = "Human upvote"
 ) -> list[Reason]:
     """Return a new reasons list with the human_upvote entry added or removed."""
     filtered = [r for r in reasons if r.get("kind") != _HUMAN_UPVOTE_KIND]
     if upvoted:
-        filtered.append(_r("Human upvote", bonus, _HUMAN_UPVOTE_KIND))
+        filtered.append(_r(label, bonus, _HUMAN_UPVOTE_KIND))
     return filtered
 
 
@@ -234,6 +241,35 @@ async def score_parse(parse_id: int, db: aiosqlite.Connection) -> None:
     await db.commit()
 
 
+async def apply_human_valid_url(
+    url_id: int, human_valid: bool | None, db: aiosqlite.Connection
+) -> None:
+    """Set human_valid on a URL and adjust its score (+30 bonus if upvoted)."""
+    async with db.execute(
+        "SELECT validity_reason, validity_score FROM urls WHERE id = ?", (url_id,)
+    ) as cur:
+        row = await cur.fetchone()
+    if row is None:
+        return
+    reasons = _apply_human_bonus(
+        json.loads(row[0] or "[]"), human_valid is True, bonus=30.0,
+        label=f"URL #{url_id} upvoted by user",
+    )
+    # url validity_score = rollup (max child download) + own reasons
+    # We keep the rollup portion and just patch the human bonus on top.
+    async with db.execute(
+        "SELECT validity_score FROM downloads WHERE url_id = ?", (url_id,)
+    ) as cur:
+        dl_scores = [r[0] async for r in cur]
+    rollup = max(dl_scores, default=0.0)
+    own_score = sum(r["score"] for r in reasons)
+    await db.execute(
+        "UPDATE urls SET human_valid = ?, validity_reason = ?, validity_score = ? WHERE id = ?",
+        (human_valid, json.dumps(reasons), rollup + own_score, url_id),
+    )
+    await db.commit()
+
+
 async def apply_human_valid_parse(
     parse_id: int, human_valid: bool | None, db: aiosqlite.Connection
 ) -> None:
@@ -245,7 +281,8 @@ async def apply_human_valid_parse(
     if row is None:
         return
     reasons = _apply_human_bonus(
-        json.loads(row[0] or "[]"), human_valid is True, bonus=10.0
+        json.loads(row[0] or "[]"), human_valid is True, bonus=10.0,
+        label=f"Parse #{parse_id} upvoted by user",
     )
     score = sum(r["score"] for r in reasons)
     download_id = row[1]
@@ -278,7 +315,8 @@ async def apply_human_valid_download(
         return
     # The bonus lives in own-reasons; strip child parse scores before patching.
     own_reasons = _apply_human_bonus(
-        json.loads(row[0] or "[]"), human_valid is True, bonus=20.0
+        json.loads(row[0] or "[]"), human_valid is True, bonus=20.0,
+        label=f"Download #{download_id} upvoted by user",
     )
     url_id = row[1]
 
@@ -319,7 +357,8 @@ async def rerank_all(
         http_status, content, error, url_id, human_valid = row
         keywords = await _keywords_for_url(url_id, db)
         reasons = _own_download_reasons(http_status, content, error, keywords)
-        reasons = _apply_human_bonus(reasons, human_valid == 1, bonus=20.0)
+        reasons = _apply_human_bonus(reasons, human_valid == 1, bonus=20.0,
+                                     label=f"Download #{dl_id} upvoted by user")
         own_score = sum(r["score"] for r in reasons)
         await db.execute(
             "UPDATE downloads SET validity_reason = ?, validity_score = ? WHERE id = ?",
@@ -342,7 +381,8 @@ async def rerank_all(
         text, download_id, url_id, human_valid = row
         keywords = await _keywords_for_url(url_id, db)
         reasons = _own_parse_reasons(text, keywords)
-        reasons = _apply_human_bonus(reasons, human_valid == 1, bonus=10.0)
+        reasons = _apply_human_bonus(reasons, human_valid == 1, bonus=10.0,
+                                     label=f"Parse #{parse_id} upvoted by user")
         score = sum(r["score"] for r in reasons)
         await db.execute(
             "UPDATE parses SET validity_score = ?, validity_reason = ? WHERE id = ?",

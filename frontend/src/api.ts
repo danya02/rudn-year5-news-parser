@@ -22,6 +22,10 @@ export interface UrlRow {
   validity_score: number;
   validity_reason: ValidityReason[] | null;
   human_valid: boolean | null;
+  download_count: number;
+  parse_count: number;
+  best_download_score: number | null;
+  best_download_id: number | null;
 }
 
 export interface UrlsResponse {
@@ -40,6 +44,8 @@ export interface ArticleRow {
   human_valid: boolean | null;
   url: string;
   category: string;
+  download_id: number;
+  url_id: number;
   title?: string;
   author?: string;
   date?: string;
@@ -76,6 +82,7 @@ export interface DownloadRow {
   validity_score: number;
   validity_reason: ValidityReason[] | null;
   human_valid: boolean | null;
+  parse_count: number;
 }
 
 export interface DownloadDetail extends DownloadRow {
@@ -179,6 +186,8 @@ export const getArticles = (params: {
   page_size?: number;
   category?: string | undefined;
   search?: string | undefined;
+  url_id?: number | undefined;
+  download_id?: number | undefined;
   sort_by?: string | undefined;
   sort_desc?: boolean | undefined;
 }) => {
@@ -187,12 +196,16 @@ export const getArticles = (params: {
   if (params.page_size) q.set('page_size', String(params.page_size));
   if (params.category) q.set('category', params.category);
   if (params.search) q.set('search', params.search);
+  if (params.url_id !== undefined) q.set('url_id', String(params.url_id));
+  if (params.download_id !== undefined) q.set('download_id', String(params.download_id));
   if (params.sort_by) q.set('sort_by', params.sort_by);
   if (params.sort_desc !== undefined) q.set('sort_desc', params.sort_desc ? '1' : '0');
   return _fetch<ArticlesResponse>(`/articles?${q}`);
 };
 
 export const getArticle = (id: number) => _fetch<ArticleDetail>(`/articles/${id}`);
+
+export const getRandomArticle = () => _fetch<ArticleDetail>('/articles/random');
 
 export const patchArticle = (id: number, human_valid: boolean | null) =>
   _fetch<{ ok: boolean }>(`/articles/${id}`, {
@@ -209,6 +222,7 @@ export const getDownloads = (params: {
   page_size?: number;
   category?: string | undefined;
   mode?: string | undefined;
+  url_id?: number | undefined;
   sort_by?: string | undefined;
   sort_desc?: boolean | undefined;
 }) => {
@@ -217,6 +231,7 @@ export const getDownloads = (params: {
   if (params.page_size) q.set('page_size', String(params.page_size));
   if (params.category) q.set('category', params.category);
   if (params.mode) q.set('mode', params.mode);
+  if (params.url_id !== undefined) q.set('url_id', String(params.url_id));
   if (params.sort_by) q.set('sort_by', params.sort_by);
   if (params.sort_desc !== undefined) q.set('sort_desc', params.sort_desc ? '1' : '0');
   return _fetch<DownloadsResponse>(`/downloads?${q}`);

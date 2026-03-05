@@ -18,6 +18,11 @@ from pipeline import score as score_pipeline
 app = Sanic("news-corpus")
 
 
+def _bool(v):
+    """Convert SQLite 0/1/None to Python bool/None for JSON serialisation."""
+    return None if v is None else bool(v)
+
+
 # ---------------------------------------------------------------------------
 # CORS
 # ---------------------------------------------------------------------------
@@ -120,7 +125,11 @@ async def add_urls(request):
     return sanic_json({"added": added, "skipped": skipped})
 
 
-_URLS_SORT = {'id', 'url', 'category', 'added_at', 'validity_score'}
+_URLS_SORT = {'id', 'url', 'category', 'added_at', 'validity_score', 'validity_score_abs'}
+
+_URLS_SORT_COL = {
+    'validity_score_abs': 'ABS(validity_score)',
+}
 
 @app.get("/api/urls")
 async def list_urls(request):
@@ -132,7 +141,8 @@ async def list_urls(request):
     sort_desc = request.args.get("sort_desc", "1") != "0"
     if sort_by not in _URLS_SORT:
         sort_by = "id"
-    order = f"{sort_by} {'DESC' if sort_desc else 'ASC'}"
+    sort_col = _URLS_SORT_COL.get(sort_by, sort_by)
+    order = f"{sort_col} {'DESC' if sort_desc else 'ASC'}"
 
     conditions: list[str] = []
     params: list = []
@@ -147,7 +157,11 @@ async def list_urls(request):
         total = (await cur.fetchone())[0]
 
     async with d.execute(
-        f"""SELECT id, url, category, added_at, validity_score, human_valid, validity_reason
+        f"""SELECT id, url, category, added_at, validity_score, human_valid, validity_reason,
+                   (SELECT COUNT(*) FROM downloads WHERE url_id = urls.id) AS download_count,
+                   (SELECT COUNT(*) FROM parses p JOIN downloads dl ON p.download_id = dl.id WHERE dl.url_id = urls.id) AS parse_count,
+                   (SELECT MAX(dl2.validity_score) FROM downloads dl2 WHERE dl2.url_id = urls.id) AS best_download_score,
+                   (SELECT dl2.id FROM downloads dl2 WHERE dl2.url_id = urls.id ORDER BY dl2.validity_score DESC LIMIT 1) AS best_download_id
             FROM urls {where} ORDER BY {order} LIMIT ? OFFSET ?""",
         params + [page_size, offset],
     ) as cur:
@@ -167,8 +181,10 @@ async def list_urls(request):
         "page_size": page_size,
         "urls": [
             {"id": r[0], "url": r[1], "category": r[2],
-             "added_at": r[3], "validity_score": r[4], "human_valid": r[5],
-             "validity_reason": _try_json(r[6])}
+             "added_at": r[3], "validity_score": r[4], "human_valid": _bool(r[5]),
+             "validity_reason": _try_json(r[6]),
+             "download_count": r[7], "parse_count": r[8],
+             "best_download_score": r[9], "best_download_id": r[10]}
             for r in rows
         ],
     })
@@ -179,10 +195,7 @@ async def patch_url(request, url_id: int):
     """Set human_valid on a URL.  Body: {"human_valid": true|false|null}"""
     body = request.json or {}
     human_valid = body.get("human_valid")  # True / False / None
-    await request.app.ctx.db.execute(
-        "UPDATE urls SET human_valid = ? WHERE id = ?", (human_valid, url_id)
-    )
-    await request.app.ctx.db.commit()
+    await score_pipeline.apply_human_valid_url(url_id, human_valid, request.app.ctx.db)
     return sanic_json({"ok": True})
 
 
@@ -191,10 +204,11 @@ async def patch_url(request, url_id: int):
 # ---------------------------------------------------------------------------
 
 _ARTICLES_SORT = {
-    'id':             'p.id',
-    'parsed_at':      'p.parsed_at',
-    'validity_score': 'p.validity_score',
-    'category':       'u.category',
+    'id':                   'p.id',
+    'parsed_at':            'p.parsed_at',
+    'validity_score':       'p.validity_score',
+    'validity_score_abs':   'ABS(p.validity_score)',
+    'category':             'u.category',
 }
 
 @app.get("/api/articles")
@@ -202,12 +216,14 @@ async def list_articles(request):
     d = request.app.ctx.db
     page      = max(1, int(request.args.get("page", 1)))
     page_size = max(1, min(100, int(request.args.get("page_size", 25))))
-    search    = request.args.get("search", "").strip()
-    category  = request.args.get("category", "").strip()
-    sort_by   = request.args.get("sort_by", "id").strip()
-    sort_desc = request.args.get("sort_desc", "1") != "0"
-    sort_col  = _ARTICLES_SORT.get(sort_by, 'p.id')
-    order     = f"{sort_col} {'DESC' if sort_desc else 'ASC'}"
+    search      = request.args.get("search", "").strip()
+    category    = request.args.get("category", "").strip()
+    url_id_s    = request.args.get("url_id", "").strip()
+    download_id_s = request.args.get("download_id", "").strip()
+    sort_by     = request.args.get("sort_by", "id").strip()
+    sort_desc   = request.args.get("sort_desc", "1") != "0"
+    sort_col    = _ARTICLES_SORT.get(sort_by, 'p.id')
+    order       = f"{sort_col} {'DESC' if sort_desc else 'ASC'}"
 
     conditions: list[str] = []
     params: list = []
@@ -217,6 +233,12 @@ async def list_articles(request):
     if search:
         conditions.append("p.text LIKE ?")
         params.append(f"%{search}%")
+    if url_id_s:
+        conditions.append("u.id = ?")
+        params.append(int(url_id_s))
+    if download_id_s:
+        conditions.append("p.download_id = ?")
+        params.append(int(download_id_s))
 
     where  = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     offset = (page - 1) * page_size
@@ -230,7 +252,8 @@ async def list_articles(request):
 
     async with d.execute(
         f"""SELECT p.id, p.mode, p.parsed_at, p.validity_score, p.human_valid,
-                   p.metadata, u.url, u.category, p.validity_reason
+                   p.metadata, u.url, u.category, p.validity_reason,
+                   p.download_id, dl.url_id
             {base} {where}
             ORDER BY {order} LIMIT ? OFFSET ?""",
         params + [page_size, offset],
@@ -260,10 +283,12 @@ async def list_articles(request):
             "mode":             row[1],
             "parsed_at":        row[2],
             "validity_score":   row[3],
-            "human_valid":      row[4],
+            "human_valid":      _bool(row[4]),
             "url":              row[6],
             "category":         row[7],
             "validity_reason":  _try_json(row[8]),
+            "download_id":      row[9],
+            "url_id":           row[10],
             **meta,
         })
 
@@ -306,7 +331,62 @@ async def get_article(request, article_id: int):
         "metadata":        _try_json(row[4]),
         "validity_score":  row[5],
         "validity_reason": _try_json(row[6]),
-        "human_valid":     row[7],
+        "human_valid":     _bool(row[7]),
+        "url":             row[8],
+        "category":        row[9],
+    })
+
+
+@app.get("/api/articles/random")
+async def get_random_article(request):
+    """Return a random parse for voting. 95% chance: unvoted (human_valid IS NULL);
+    5% chance: already voted (as an attention check)."""
+    import random as _random
+    d = request.app.ctx.db
+
+    attention_check = _random.random() < 0.05
+
+    query = """SELECT p.id, p.mode, p.parsed_at, p.text, p.metadata,
+                      p.validity_score, p.validity_reason, p.human_valid,
+                      u.url, u.category
+               FROM parses p
+               JOIN downloads dl ON p.download_id = dl.id
+               JOIN urls u ON dl.url_id = u.id
+               WHERE p.text IS NOT NULL {where}
+               ORDER BY RANDOM()
+               LIMIT 1"""
+
+    where = "AND p.human_valid IS NOT NULL" if attention_check else "AND p.human_valid IS NULL"
+
+    async with d.execute(query.format(where=where)) as cur:
+        row = await cur.fetchone()
+
+    # Fallback: if the desired pool is empty, try the other
+    if row is None:
+        fallback_where = "AND p.human_valid IS NULL" if attention_check else ""
+        async with d.execute(query.format(where=fallback_where)) as cur:
+            row = await cur.fetchone()
+
+    if row is None:
+        return sanic_json({"error": "no articles"}, status=404)
+
+    def _try_json(s):
+        if not s:
+            return None
+        try:
+            return json.loads(s)
+        except (json.JSONDecodeError, TypeError):
+            return s
+
+    return sanic_json({
+        "id":              row[0],
+        "mode":            row[1],
+        "parsed_at":       row[2],
+        "text":            row[3],
+        "metadata":        _try_json(row[4]),
+        "validity_score":  row[5],
+        "validity_reason": _try_json(row[6]),
+        "human_valid":     _bool(row[7]),
         "url":             row[8],
         "category":        row[9],
     })
@@ -326,12 +406,13 @@ async def patch_article(request, article_id: int):
 # ---------------------------------------------------------------------------
 
 _DOWNLOADS_SORT = {
-    'id':             'dl.id',
-    'downloaded_at':  'dl.downloaded_at',
-    'validity_score': 'dl.validity_score',
-    'http_status':    'dl.http_status',
-    'mode':           'dl.mode',
-    'category':       'u.category',
+    'id':                   'dl.id',
+    'downloaded_at':        'dl.downloaded_at',
+    'validity_score':       'dl.validity_score',
+    'validity_score_abs':   'ABS(dl.validity_score)',
+    'http_status':          'dl.http_status',
+    'mode':                 'dl.mode',
+    'category':             'u.category',
 }
 
 @app.get("/api/downloads")
@@ -341,6 +422,7 @@ async def list_downloads(request):
     page_size = max(1, min(100, int(request.args.get("page_size", 25))))
     category  = request.args.get("category", "").strip()
     mode      = request.args.get("mode", "").strip()
+    url_id_s  = request.args.get("url_id", "").strip()
     sort_by   = request.args.get("sort_by", "id").strip()
     sort_desc = request.args.get("sort_desc", "1") != "0"
     sort_col  = _DOWNLOADS_SORT.get(sort_by, 'dl.id')
@@ -354,6 +436,9 @@ async def list_downloads(request):
     if mode:
         conditions.append("dl.mode = ?")
         params.append(mode)
+    if url_id_s:
+        conditions.append("dl.url_id = ?")
+        params.append(int(url_id_s))
 
     where  = ("WHERE " + " AND ".join(conditions)) if conditions else ""
     offset = (page - 1) * page_size
@@ -366,7 +451,8 @@ async def list_downloads(request):
     async with d.execute(
         f"""SELECT dl.id, dl.url_id, dl.mode, dl.downloaded_at, dl.http_status,
                    dl.error, dl.validity_score, dl.validity_reason, dl.human_valid,
-                   u.url, u.category
+                   u.url, u.category,
+                   (SELECT COUNT(*) FROM parses WHERE download_id = dl.id) AS parse_count
             {base} {where}
             ORDER BY {order} LIMIT ? OFFSET ?""",
         params + [page_size, offset],
@@ -395,9 +481,10 @@ async def list_downloads(request):
                 "error":          r[5],
                 "validity_score": r[6],
                 "validity_reason": _try_json(r[7]),
-                "human_valid":    r[8],
+                "human_valid":    _bool(r[8]),
                 "url":            r[9],
                 "category":       r[10],
+                "parse_count":    r[11],
             }
             for r in rows
         ],
@@ -442,7 +529,7 @@ async def get_download(request, download_id: int):
         "error":           row[7],
         "validity_score":  row[8],
         "validity_reason": _try_json(row[9]),
-        "human_valid":     row[10],
+        "human_valid":     _bool(row[10]),
         "url":             row[11],
         "category":        row[12],
     })

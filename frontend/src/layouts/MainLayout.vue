@@ -28,12 +28,17 @@
 
         <q-item clickable v-ripple :to="{ path: '/articles' }" active-class="text-primary">
           <q-item-section avatar><q-icon name="article" /></q-item-section>
-          <q-item-section>Articles</q-item-section>
+          <q-item-section>Parses</q-item-section>
         </q-item>
 
         <q-item clickable v-ripple :to="{ path: '/keywords' }" active-class="text-primary">
           <q-item-section avatar><q-icon name="label" /></q-item-section>
           <q-item-section>Keywords</q-item-section>
+        </q-item>
+
+        <q-item clickable v-ripple :to="{ path: '/vote' }" active-class="text-primary">
+          <q-item-section avatar><q-icon name="how_to_vote" /></q-item-section>
+          <q-item-section>Vote</q-item-section>
         </q-item>
       </q-list>
     </q-drawer>

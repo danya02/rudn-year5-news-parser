@@ -11,6 +11,7 @@ const routes: RouteRecordRaw[] = [
       { path: 'articles/:id', component: () => import('pages/ArticleDetailPage.vue') },
       { path: 'downloads', component: () => import('pages/DownloadsPage.vue') },
       { path: 'keywords', component: () => import('pages/KeywordsPage.vue') },
+      { path: 'vote', component: () => import('pages/VotePage.vue') },
     ],
   },
 

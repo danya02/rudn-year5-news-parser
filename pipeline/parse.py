@@ -82,7 +82,7 @@ async def parse_all(
     # Only attempt downloads that have content and aren't human-rejected.
     async with db.execute(
         """SELECT id, content FROM downloads
-           WHERE validity_score <= ?
+           WHERE (validity_score <= ? OR NOT EXISTS (SELECT 1 FROM parses WHERE download_id = downloads.id))
            AND content IS NOT NULL
            AND (human_valid IS NULL OR human_valid = 1)""",
         (max_score,),

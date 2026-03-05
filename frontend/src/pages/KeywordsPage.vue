@@ -50,6 +50,9 @@ import { ref, onMounted } from 'vue';
 import { useQuasar, type QTableProps } from 'quasar';
 import * as api from '../api';
 import type { Keyword } from '../api';
+import { useKeywordCounter } from '../useKeywordCounter';
+
+const { increment: incrementKeywordCounter, reset: resetKeywordCounter } = useKeywordCounter();
 
 const $q = useQuasar();
 const rows = ref<Keyword[]>([]);
@@ -87,6 +90,7 @@ async function rerank() {
   try {
     await api.startRerank();
     dirty.value = false;
+    resetKeywordCounter();
     $q.notify({ type: 'positive', message: 'Rerank job started' });
   } catch (e) {
     $q.notify({ type: 'negative', message: String(e) });
@@ -105,6 +109,7 @@ async function addKeyword() {
     if (!allCategories.value.includes(kw.category)) allCategories.value.push(kw.category);
     newKeyword.value = '';
     dirty.value = true;
+    incrementKeywordCounter();
     $q.notify({ type: 'positive', message: 'Keyword added' });
   } catch (e) {
     $q.notify({ type: 'negative', message: String(e) });

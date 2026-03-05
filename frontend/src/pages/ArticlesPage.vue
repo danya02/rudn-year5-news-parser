@@ -11,7 +11,17 @@
         @update:model-value="onFilterChange"
       />
       <q-btn label="Search" icon="search" color="primary" dense @click="onFilterChange" />
+      <q-space />
+      <q-btn label="Rerank" icon="refresh" :color="keywordsSinceRerank > 0 ? 'warning' : 'primary'" dense
+        :loading="rerankLoading" @click="rerank" />
     </div>
+
+    <q-banner v-if="keywordsSinceRerank > 5" class="bg-warning text-white q-mb-md" rounded>
+      {{ keywordsSinceRerank }} keywords added since last rerank. Scores may be out of date.
+      <template #action>
+        <q-btn flat label="Rerank now" :loading="rerankLoading" @click="rerank" />
+      </template>
+    </q-banner>
 
     <q-table
       :rows="rows" :columns="columns" row-key="id"
@@ -36,8 +46,21 @@
           </span>
         </q-td>
       </template>
+      <template #body-cell-validity_score_abs="props">
+        <q-td :props="props">{{ Math.abs(props.row.validity_score).toFixed(2) }}</q-td>
+      </template>
       <template #body-cell-parsed_at="props">
         <q-td :props="props">{{ new Date((props.row.parsed_at as number) * 1000).toLocaleDateString() }}</q-td>
+      </template>
+      <template #body-cell-url_id="props">
+        <q-td :props="props">
+          <router-link :to="`/downloads?url_id=${props.row.url_id}`" class="text-primary">#{{ props.row.url_id }}</router-link>
+        </q-td>
+      </template>
+      <template #body-cell-download_id="props">
+        <q-td :props="props">
+          <router-link :to="`/downloads?url_id=${props.row.url_id}`" class="text-primary">#{{ props.row.download_id }}</router-link>
+        </q-td>
       </template>
     </q-table>
   </q-page>
@@ -49,6 +72,7 @@ import { useRouter, useRoute } from 'vue-router';
 import { useQuasar, type QTableProps } from 'quasar';
 import * as api from '../api';
 import type { ArticleRow } from '../api';
+import { useKeywordCounter } from '../useKeywordCounter';
 
 const $q = useQuasar();
 const router = useRouter();
@@ -56,8 +80,13 @@ const route = useRoute();
 const rows = ref<ArticleRow[]>([]);
 const categories = ref<string[]>([]);
 const loading = ref(false);
+const rerankLoading = ref(false);
 const searchText = ref('');
 const filterCategory = ref('');
+const filterUrlId = ref<number | undefined>(undefined);
+const filterDownloadId = ref<number | undefined>(undefined);
+
+const { keywordsSinceRerank, reset: resetKeywordCounter } = useKeywordCounter();
 
 const columns: QTableProps['columns'] = [
   { name: 'id', label: 'ID', field: 'id', align: 'right', sortable: true },
@@ -66,6 +95,9 @@ const columns: QTableProps['columns'] = [
   { name: 'category', label: 'Category', field: 'category', align: 'left', sortable: true },
   { name: 'parsed_at', label: 'Parsed', field: 'parsed_at', align: 'right', sortable: true },
   { name: 'validity_score', label: 'Score', field: 'validity_score', align: 'right', sortable: true },
+  { name: 'validity_score_abs', label: '|Score|', field: (row: ArticleRow) => Math.abs(row.validity_score), align: 'right', sortable: true },
+  { name: 'url_id', label: 'URL', field: 'url_id', align: 'right', sortable: false },
+  { name: 'download_id', label: 'DL', field: 'download_id', align: 'right', sortable: false },
 ];
 
 const pagination = ref({ page: 1, rowsPerPage: 25, rowsNumber: 0, sortBy: 'id', descending: true });
@@ -90,6 +122,8 @@ async function load(page: number, rowsPerPage: number, sortBy: string | null, de
       page, page_size: rowsPerPage,
       category: filterCategory.value || undefined,
       search: searchText.value || undefined,
+      url_id: filterUrlId.value,
+      download_id: filterDownloadId.value,
       sort_by: resolvedSort,
       sort_desc: descending,
     });
@@ -110,6 +144,17 @@ function onRowClick(_: Event, row: ArticleRow) {
   void router.push(`/articles/${row.id}`);
 }
 
+async function rerank() {
+  rerankLoading.value = true;
+  try {
+    await api.startRerank();
+    resetKeywordCounter();
+    $q.notify({ type: 'positive', message: 'Rerank job started' });
+  } catch (e) {
+    $q.notify({ type: 'negative', message: String(e) });
+  } finally { rerankLoading.value = false; }
+}
+
 onMounted(() => {
   api.getCategories().then(c => { categories.value = c; }).catch(() => {});
   const q = route.query;
@@ -119,6 +164,8 @@ onMounted(() => {
   const descending = q.desc !== '0';
   searchText.value = (q.search as string) || '';
   filterCategory.value = (q.category as string) || '';
+  if (q.url_id) filterUrlId.value = Number(q.url_id);
+  if (q.download_id) filterDownloadId.value = Number(q.download_id);
   void load(page, pageSize, sortBy, descending);
 });
 </script>
