@@ -339,33 +339,83 @@ async def get_article(request, article_id: int):
 
 @app.get("/api/articles/random")
 async def get_random_article(request):
-    """Return a random parse for voting. 95% chance: unvoted (human_valid IS NULL);
-    5% chance: already voted (as an attention check)."""
+    """Return a random parse for voting.
+    Drawing probabilities:
+      93% — unvoted, URL has no upvoted parse yet (primary interesting pool), uncertainty-weighted
+       5% — already voted (attention check), uniform random
+       2% — unvoted, but URL already has an upvoted parse (lower priority), uncertainty-weighted
+    Falls back to a wider pool if the desired pool is empty.
+    Uses COUNT+OFFSET instead of ORDER BY RANDOM() to avoid full-table sort.
+    """
     import random as _random
     d = request.app.ctx.db
 
-    attention_check = _random.random() < 0.05
+    r = _random.random()
+    attention_check  = r < 0.05
+    url_dup_check    = not attention_check and r < 0.07  # 0.05..0.07 = 2%
+    # remaining 93%: primary pool (unvoted, no upvoted sibling)
 
-    query = """SELECT p.id, p.mode, p.parsed_at, p.text, p.metadata,
-                      p.validity_score, p.validity_reason, p.human_valid,
-                      u.url, u.category
-               FROM parses p
-               JOIN downloads dl ON p.download_id = dl.id
-               JOIN urls u ON dl.url_id = u.id
-               WHERE p.text IS NOT NULL {where}
-               ORDER BY RANDOM()
-               LIMIT 1"""
+    # Clause: URL has no other upvoted parse
+    _no_upvoted_url = """AND NOT EXISTS (
+        SELECT 1 FROM parses p2
+        JOIN downloads dl2 ON p2.download_id = dl2.id
+        WHERE dl2.url_id = (SELECT url_id FROM downloads WHERE id = p.download_id)
+          AND p2.human_valid = 1
+    )"""
 
-    where = "AND p.human_valid IS NOT NULL" if attention_check else "AND p.human_valid IS NULL"
+    id_query = """SELECT p.id, p.validity_score
+                  FROM parses p
+                  WHERE p.text IS NOT NULL {where}
+                  LIMIT {limit} OFFSET {offset}"""
 
-    async with d.execute(query.format(where=where)) as cur:
+    count_query = "SELECT COUNT(*) FROM parses p WHERE p.text IS NOT NULL {where}"
+
+    full_query = """SELECT p.id, p.mode, p.parsed_at, p.text, p.metadata,
+                           p.validity_score, p.validity_reason, p.human_valid,
+                           u.url, u.category
+                    FROM parses p
+                    JOIN downloads dl ON p.download_id = dl.id
+                    JOIN urls u ON dl.url_id = u.id
+                    WHERE p.id = ?"""
+
+    async def pick_id(where_clause, pool_size=50, uniform=False):
+        async with d.execute(count_query.format(where=where_clause)) as cur:
+            total = (await cur.fetchone())[0]
+        if total == 0:
+            return None
+        offset = _random.randrange(total)
+        limit = min(pool_size, total)
+        async with d.execute(id_query.format(where=where_clause, limit=limit, offset=offset)) as cur:
+            candidates = await cur.fetchall()
+        if len(candidates) < limit:
+            remaining = limit - len(candidates)
+            async with d.execute(id_query.format(where=where_clause, limit=remaining, offset=0)) as cur:
+                candidates += await cur.fetchall()
+        if uniform:
+            return _random.choice(candidates)[0]
+        weights = [1.0 / (1.0 + abs(r[1])) for r in candidates]
+        return _random.choices(candidates, weights=weights, k=1)[0][0]
+
+    if attention_check:
+        chosen_id = await pick_id("AND p.human_valid IS NOT NULL", pool_size=1, uniform=True)
+    elif url_dup_check:
+        # Unvoted parses whose URL already has an upvoted sibling
+        chosen_id = await pick_id(f"AND p.human_valid IS NULL AND NOT {_no_upvoted_url[4:]}", pool_size=50)
+    else:
+        # Primary: unvoted, URL not yet covered
+        chosen_id = await pick_id(f"AND p.human_valid IS NULL {_no_upvoted_url}", pool_size=50)
+
+    # Fallback cascade: widen pool if preferred tier is empty
+    if chosen_id is None and not attention_check:
+        chosen_id = await pick_id("AND p.human_valid IS NULL", pool_size=50)
+    if chosen_id is None:
+        chosen_id = await pick_id("", pool_size=1, uniform=True)
+
+    if chosen_id is None:
+        return sanic_json({"error": "no articles"}, status=404)
+
+    async with d.execute(full_query, (chosen_id,)) as cur:
         row = await cur.fetchone()
-
-    # Fallback: if the desired pool is empty, try the other
-    if row is None:
-        fallback_where = "AND p.human_valid IS NULL" if attention_check else ""
-        async with d.execute(query.format(where=fallback_where)) as cur:
-            row = await cur.fetchone()
 
     if row is None:
         return sanic_json({"error": "no articles"}, status=404)

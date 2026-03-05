@@ -5,7 +5,7 @@ DB_PATH = "corpus.db"
 
 async def open_db() -> aiosqlite.Connection:
     """Open the database, create tables if needed, and return the connection."""
-    db = await aiosqlite.connect(DB_PATH)
+    db = await aiosqlite.connect(DB_PATH, isolation_level=None)  # autocommit; transactions managed explicitly
     db.row_factory = aiosqlite.Row
     await _init(db)
     return db

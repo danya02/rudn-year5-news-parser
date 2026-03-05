@@ -189,6 +189,7 @@ async def score_download(download_id: int, db: aiosqlite.Connection) -> None:
     Analyse a download row, persist its own reasons, set the initial composite
     score (no parses yet), and roll up to the parent url.
     """
+    # --- reads (outside transaction) ---
     async with db.execute(
         "SELECT http_status, content, error, url_id FROM downloads WHERE id = ?",
         (download_id,),
@@ -200,15 +201,22 @@ async def score_download(download_id: int, db: aiosqlite.Connection) -> None:
     http_status, content, error, url_id = row[0], row[1], row[2], row[3]
     keywords = await _keywords_for_url(url_id, db)
 
+    # --- compute ---
     reasons = _own_download_reasons(http_status, content, error, keywords)
     own_score = sum(r["score"] for r in reasons)
 
-    await db.execute(
-        "UPDATE downloads SET validity_reason = ?, validity_score = ? WHERE id = ?",
-        (json.dumps(reasons), own_score, download_id),
-    )
-    await _recompute_url_score(url_id, db)
-    await db.commit()
+    # --- writes (short transaction) ---
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        await db.execute(
+            "UPDATE downloads SET validity_reason = ?, validity_score = ? WHERE id = ?",
+            (json.dumps(reasons), own_score, download_id),
+        )
+        await _recompute_url_score(url_id, db)
+        await db.execute("COMMIT")
+    except Exception:
+        await db.execute("ROLLBACK")
+        raise
 
 
 async def score_parse(parse_id: int, db: aiosqlite.Connection) -> None:
@@ -216,6 +224,7 @@ async def score_parse(parse_id: int, db: aiosqlite.Connection) -> None:
     Analyse a parse row, persist its own reasons, then roll up through the
     parent download (recomputing its composite) and up to the url.
     """
+    # --- reads (outside transaction) ---
     async with db.execute(
         """SELECT p.text, p.download_id, d.url_id
            FROM parses p JOIN downloads d ON p.download_id = d.id
@@ -229,104 +238,150 @@ async def score_parse(parse_id: int, db: aiosqlite.Connection) -> None:
     text, download_id, url_id = row[0], row[1], row[2]
     keywords = await _keywords_for_url(url_id, db)
 
+    # --- compute ---
     reasons = _own_parse_reasons(text, keywords)
     score = sum(r["score"] for r in reasons)
 
-    await db.execute(
-        "UPDATE parses SET validity_score = ?, validity_reason = ? WHERE id = ?",
-        (score, json.dumps(reasons), parse_id),
-    )
-    await _recompute_download_composite(download_id, db)
-    await _recompute_url_score(url_id, db)
-    await db.commit()
+    # --- writes (short transaction) ---
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        await db.execute(
+            "UPDATE parses SET validity_score = ?, validity_reason = ? WHERE id = ?",
+            (score, json.dumps(reasons), parse_id),
+        )
+        await _recompute_download_composite(download_id, db)
+        await _recompute_url_score(url_id, db)
+        await db.execute("COMMIT")
+    except Exception:
+        await db.execute("ROLLBACK")
+        raise
 
 
 async def apply_human_valid_url(
     url_id: int, human_valid: bool | None, db: aiosqlite.Connection
 ) -> None:
     """Set human_valid on a URL and adjust its score (+30 bonus if upvoted)."""
+    # --- reads (outside transaction) ---
     async with db.execute(
-        "SELECT validity_reason, validity_score FROM urls WHERE id = ?", (url_id,)
+        "SELECT validity_reason FROM urls WHERE id = ?", (url_id,)
     ) as cur:
         row = await cur.fetchone()
     if row is None:
         return
-    reasons = _apply_human_bonus(
-        json.loads(row[0] or "[]"), human_valid is True, bonus=30.0,
-        label=f"URL #{url_id} upvoted by user",
-    )
-    # url validity_score = rollup (max child download) + own reasons
-    # We keep the rollup portion and just patch the human bonus on top.
     async with db.execute(
         "SELECT validity_score FROM downloads WHERE url_id = ?", (url_id,)
     ) as cur:
         dl_scores = [r[0] async for r in cur]
+
+    # --- compute ---
+    reasons = _apply_human_bonus(
+        json.loads(row[0] or "[]"), human_valid is True, bonus=30.0,
+        label=f"URL #{url_id} upvoted by user",
+    )
     rollup = max(dl_scores, default=0.0)
     own_score = sum(r["score"] for r in reasons)
-    await db.execute(
-        "UPDATE urls SET human_valid = ?, validity_reason = ?, validity_score = ? WHERE id = ?",
-        (human_valid, json.dumps(reasons), rollup + own_score, url_id),
-    )
-    await db.commit()
+
+    # --- writes (short transaction) ---
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        await db.execute(
+            "UPDATE urls SET human_valid = ?, validity_reason = ?, validity_score = ? WHERE id = ?",
+            (human_valid, json.dumps(reasons), rollup + own_score, url_id),
+        )
+        await db.execute("COMMIT")
+    except Exception:
+        await db.execute("ROLLBACK")
+        raise
 
 
 async def apply_human_valid_parse(
     parse_id: int, human_valid: bool | None, db: aiosqlite.Connection
 ) -> None:
-    """Set human_valid on a parse and adjust its score (+10 bonus if upvoted)."""
+    """Set human_valid on a parse and adjust its score (+10 bonus if upvoted).
+    When downvoting (human_valid=False), also applies to all parses with identical text."""
+    # --- reads (outside transaction) ---
     async with db.execute(
-        "SELECT validity_reason, download_id FROM parses WHERE id = ?", (parse_id,)
+        "SELECT validity_reason, download_id, text FROM parses WHERE id = ?", (parse_id,)
     ) as cur:
         row = await cur.fetchone()
     if row is None:
         return
-    reasons = _apply_human_bonus(
-        json.loads(row[0] or "[]"), human_valid is True, bonus=10.0,
-        label=f"Parse #{parse_id} upvoted by user",
-    )
-    score = sum(r["score"] for r in reasons)
-    download_id = row[1]
+    download_id, text = row[1], row[2]
 
-    await db.execute(
-        "UPDATE parses SET human_valid = ?, validity_reason = ?, validity_score = ? WHERE id = ?",
-        (human_valid, json.dumps(reasons), score, parse_id),
-    )
-    async with db.execute(
-        "SELECT url_id FROM downloads WHERE id = ?", (download_id,)
-    ) as cur:
-        dl_row = await cur.fetchone()
-    if dl_row is None:
-        return
-    url_id = dl_row[0]
-    await _recompute_download_composite(download_id, db)
-    await _recompute_url_score(url_id, db)
-    await db.commit()
+    # When downvoting, collect all parse IDs with the same text
+    if human_valid is False and text:
+        async with db.execute(
+            "SELECT id, validity_reason, download_id FROM parses WHERE text = ?", (text,)
+        ) as cur:
+            duplicates = [(r[0], r[1], r[2]) async for r in cur]
+    else:
+        duplicates = [(parse_id, row[0], download_id)]
+
+    # Collect all affected download_ids → url_ids for rollup
+    affected_download_ids = list({r[2] for r in duplicates})
+    affected_url_ids = []
+    for dl_id in affected_download_ids:
+        async with db.execute("SELECT url_id FROM downloads WHERE id = ?", (dl_id,)) as cur:
+            dl_row = await cur.fetchone()
+        if dl_row:
+            affected_url_ids.append(dl_row[0])
+    affected_url_ids = list(set(affected_url_ids))
+
+    # --- writes (short transaction) ---
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        for dup_id, dup_reasons_json, dup_dl_id in duplicates:
+            reasons = _apply_human_bonus(
+                json.loads(dup_reasons_json or "[]"), human_valid is True, bonus=10.0,
+                label=f"Parse #{dup_id} upvoted by user",
+            )
+            score = sum(r["score"] for r in reasons)
+            await db.execute(
+                "UPDATE parses SET human_valid = ?, validity_reason = ?, validity_score = ? WHERE id = ?",
+                (human_valid, json.dumps(reasons), score, dup_id),
+            )
+        for dl_id in affected_download_ids:
+            await _recompute_download_composite(dl_id, db)
+        for url_id in affected_url_ids:
+            await _recompute_url_score(url_id, db)
+        await db.execute("COMMIT")
+    except Exception:
+        await db.execute("ROLLBACK")
+        raise
 
 
 async def apply_human_valid_download(
     download_id: int, human_valid: bool | None, db: aiosqlite.Connection
 ) -> None:
     """Set human_valid on a download and adjust its score (+20 bonus if upvoted)."""
+    # --- reads (outside transaction) ---
     async with db.execute(
         "SELECT validity_reason, url_id FROM downloads WHERE id = ?", (download_id,)
     ) as cur:
         row = await cur.fetchone()
     if row is None:
         return
-    # The bonus lives in own-reasons; strip child parse scores before patching.
+
+    # --- compute ---
     own_reasons = _apply_human_bonus(
         json.loads(row[0] or "[]"), human_valid is True, bonus=20.0,
         label=f"Download #{download_id} upvoted by user",
     )
     url_id = row[1]
 
-    await db.execute(
-        "UPDATE downloads SET human_valid = ?, validity_reason = ? WHERE id = ?",
-        (human_valid, json.dumps(own_reasons), download_id),
-    )
-    await _recompute_download_composite(download_id, db)
-    await _recompute_url_score(url_id, db)
-    await db.commit()
+    # --- writes (short transaction) ---
+    await db.execute("BEGIN IMMEDIATE")
+    try:
+        await db.execute(
+            "UPDATE downloads SET human_valid = ?, validity_reason = ? WHERE id = ?",
+            (human_valid, json.dumps(own_reasons), download_id),
+        )
+        await _recompute_download_composite(download_id, db)
+        await _recompute_url_score(url_id, db)
+        await db.execute("COMMIT")
+    except Exception:
+        await db.execute("ROLLBACK")
+        raise
 
 
 async def rerank_all(
@@ -342,6 +397,8 @@ async def rerank_all(
         download_ids = [row[0] async for row in cur]
     async with db.execute("SELECT id FROM parses ORDER BY id") as cur:
         parse_ids = [row[0] async for row in cur]
+
+    await db.execute("BEGIN IMMEDIATE")
 
     total = len(download_ids) + len(parse_ids)
     done = 0
@@ -402,4 +459,4 @@ async def rerank_all(
     for url_id in url_ids:
         await _recompute_url_score(url_id, db)
 
-    await db.commit()
+    await db.execute("COMMIT")
